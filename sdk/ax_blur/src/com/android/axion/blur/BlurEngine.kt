@@ -41,6 +41,9 @@ import android.view.ViewTreeObserver
 import com.android.axion.blur.settings.AxBackdropBlurInteractor
 import com.android.axion.blur.settings.AxBackdropBlurSettingsSpec
 import com.android.axion.blur.settings.AxBackdropBlurSettingsSubscription
+import com.android.internal.graphics.ColorUtils
+import com.android.internal.graphics.drawable.AxBlurCustomization
+import com.android.internal.graphics.drawable.AxBlurRimPainter
 import com.android.internal.graphics.drawable.BackgroundBlurDrawable
 import java.io.PrintWriter
 import kotlin.math.PI
@@ -103,6 +106,14 @@ open class BlurEngine @JvmOverloads constructor(
     private var blurRadiusPx = 0f
     private var alpha = 255
     private var overlayColor = Color.TRANSPARENT
+    private val customization = AxBlurCustomization.getInstance(view.context)
+    private var customizationState: AxBlurCustomization.State = customization.state
+    private var observingCustomization = false
+    private var rimPainter: AxBlurRimPainter? = null
+    private val customizationListener = Runnable {
+        customizationState = customization.state
+        view.postInvalidateOnAnimation()
+    }
     private var sourceView: View? = null
     private var crossWindowAlphaSource: View? = null
     private var sourceBlurRecorded = false
@@ -331,6 +342,10 @@ open class BlurEngine @JvmOverloads constructor(
     private fun onAttachedToWindow() {
         if (attached) return
         attached = true
+        if (!observingCustomization) {
+            observingCustomization = true
+            customization.addListener(customizationListener)
+        }
         applyBlurSettings()
         updateSettingsObserver()
         updatePreDrawObserver()
@@ -339,6 +354,11 @@ open class BlurEngine @JvmOverloads constructor(
     private fun onDetachedFromWindow() {
         if (!attached) return
         attached = false
+        if (observingCustomization) {
+            observingCustomization = false
+            customization.removeListener(customizationListener)
+        }
+        rimPainter = null
         stopSettingsObserver()
         clear()
     }
@@ -637,6 +657,7 @@ open class BlurEngine @JvmOverloads constructor(
             return false
         }
         if (!drewCrossWindow) clearKey(key)
+        drawRim(canvas, left, top, right, bottom, cornerRadii, cornerRadius, clipPath, surfaceAlpha)
         lastDrawPath = when {
             drewSource && drewCrossWindow -> "cross_window_source"
             drewSource -> "source"
@@ -657,7 +678,7 @@ open class BlurEngine @JvmOverloads constructor(
         alpha: Int,
         key: Any,
         clipPath: Path?,
-        color: Int = overlayColor,
+        color: Int = effectiveOverlayColor(),
     ): Boolean {
         if (!AxBlurSupport.supportsCrossWindowBlur()) return false
         val blurDrawable = blurDrawableFor(key) ?: return false
@@ -1272,6 +1293,7 @@ open class BlurEngine @JvmOverloads constructor(
         clipPath: Path?,
         alpha: Int = 255,
     ) {
+        val overlayColor = effectiveOverlayColor()
         if (Color.alpha(overlayColor) == 0) return
         overlayPaint.alpha = (Color.alpha(overlayColor) * alpha / 255f)
             .roundToInt()
@@ -1408,6 +1430,55 @@ open class BlurEngine @JvmOverloads constructor(
         resolvedDrawableAlphas.clear()
         updatePreDrawObserver()
         invalidateHost()
+    }
+
+    /**
+     * Overlay colour with the global blur tint (Settings › Display › Blur) laid over it. The tint
+     * is composited rather than substituted so surfaces that encode state in their overlay, such
+     * as active and inactive tiles, stay distinguishable.
+     */
+    private fun effectiveOverlayColor(): Int {
+        val state = customizationState
+        if (!state.tintEnabled) return overlayColor
+        val tint = state.resolveTint(view.context, overlayColor)
+        // 0x01 alpha marks a gradient overlay; keep the marker so drawOverlay still fades it.
+        if (overlayColor and 0xFF000000.toInt() == 0x01000000) {
+            return tint and 0x00FFFFFF or 0x01000000
+        }
+        return ColorUtils.compositeColors(tint, overlayColor)
+    }
+
+    private fun drawRim(
+        canvas: Canvas,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+        cornerRadii: FloatArray?,
+        cornerRadius: Float,
+        clipPath: Path?,
+        alpha: Int,
+    ) {
+        val rim = customizationState.rim
+        if (!rim.enabled) {
+            rimPainter = null
+            return
+        }
+        val painter = rimPainter ?: AxBlurRimPainter().also { rimPainter = it }
+        painter.draw(
+            canvas,
+            rim,
+            view.resources.displayMetrics.density,
+            left.toFloat(),
+            top.toFloat(),
+            right.toFloat(),
+            bottom.toFloat(),
+            cornerRadius,
+            cornerRadii,
+            clipPath,
+            alpha,
+            null,
+        )
     }
 
     private fun invalidateHost() {
